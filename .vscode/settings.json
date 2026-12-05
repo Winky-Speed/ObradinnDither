@@ -1,0 +1,15 @@
+{
+    "terminal.integrated.defaultProfile.windows": "Command Prompt",
+    "code-runner.runInTerminal": true,
+    "code-runner.saveFileBeforeRun": true,
+    "code-runner.ignoreSelection": true,
+    "code-runner.executorMap": {
+        "cpp": "cmd.exe /d /c call \"$workspaceRoot\\.vscode\\run-sfml.cmd\" $fullFileName"
+    },
+    "C_Cpp.default.compilerPath": "E:/Lib/mingw64/bin/g++.exe",
+    "C_Cpp.default.cppStandard": "c++17",
+    "C_Cpp.default.includePath": [
+        "${workspaceFolder}/**",
+        "E:/Lib/SFML-3.1.0/include"
+    ]
+}
