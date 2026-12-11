@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <utility>
@@ -15,14 +16,15 @@ using namespace sf;
 // 白噪声用二维数组存，noise[y][x]是第y行第x列的灰度值
 using NoiseMatrix = std::vector<std::vector<std::uint8_t>>;
 
-// 保存噪声方块的尺寸和它铺到原图上时的缩放、平移参数
+// 保存噪声方块的尺寸，以及它铺到抖动输入图像上时的缩放、平移参数
 // 抖动结果与噪声预览共用这份参数，两个窗口会采样同一套阈值
-// offset.x和offset.y以原图像素为单位，正值分别向右和向下移动
+// 缩放和平移都以参与抖动的像素为单位。缩小显示时，一个抖动像素对应一个窗口像素
+// offset.x和offset.y的正值分别向右和向下移动
 struct NoiseSettings
 {
     unsigned int side = 128; // 每边的噪声格数，默认生成128×128的方块
-    float scale = 1.f;       // 每个噪声格在原图上占的宽度，2表示占2×2个原图像素
-    Vector2i offset{};       // 默认是(0, 0)，让噪声方块从原图左上角开始平铺
+    float scale = 1.f;       // 每个噪声格占的宽度，2表示占2×2个抖动输入像素
+    Vector2i offset{};       // 默认是(0, 0)，让噪声方块从抖动输入图像的左上角开始平铺
 };
 
 // 抖动调色盘
@@ -45,12 +47,14 @@ constexpr std::array imageSources{
     ImageSource{"img/liam-appelbe-dither-test.png", "Liam Appelbe test image"}
 };
 
-// 当前测试图所需的灰度像素和两张纹理，尺寸都跟当前原图一致
+// 当前测试图的灰度图、两张纹理，以及绘制它们时使用的View
 struct DitherImage
 {
     Image grayscale;         // CPU上的灰度图，用来逐像素和噪声阈值比较
     Texture originalTexture; // 按1时显示的原图
-    Texture ditherTexture;   // 由抖动的输出像素更新，按3时显示
+    Texture ditherTexture;   // 与参与抖动的灰度图尺寸一致
+    View originalView;
+    View ditherView;
 };
 
 // 从imagePath读取原图，把读到的像素存进image，供后面显示原图和计算灰度使用
@@ -68,7 +72,7 @@ bool LoadImg(const char *imagePath, Image &image)
 
 // 根据第一张图和桌面大小创建两个窗口，并把噪声预览放在主窗口右侧
 // imageSize是第一张图的宽高，title是主窗口初始标题
-// 这里确定两个窗口的尺寸和摆放，换图时由FitImageView调整主窗口里的绘制区域
+// 这里确定两个窗口的尺寸和摆放，换图时由PrepareDitherImage调整主窗口里的绘制区域
 // 两个窗口都成功打开时返回true
 bool Init(RenderWindow &window, RenderWindow &noiseWindow, Vector2u imageSize, const char *title)
 {
@@ -127,68 +131,79 @@ Image MakeGrayscale(const Image &image)
     return Image(image.getSize(), image_copy.data());
 }
 
-// 按path读图，生成用于比较阈值的灰度图，并按原图尺寸准备两张纹理
-// current是正在显示的图片，先把新数据准备在staged里，再一次替换
-// 读图或创建纹理失败时返回false，主循环可以继续画当前这张图
-bool LoadDitherImage(const char *path, DitherImage &current)
-{
-    Image original;
-    if (!LoadImg(path, original))
-        return false;
-
-    DitherImage staged;
-    // 按原图尺寸分配抖动纹理，之后由Mainloop逐像素填入结果
-    // 这里的resize决定纹理里有多少像素，放大或缩小显示由FitImageView处理
-    if (!staged.originalTexture.loadFromImage(original) || !staged.ditherTexture.resize(original.getSize()))
-    {
-        std::cerr << "准备图片纹理失败：" << path << '\n';
-        return false;
-    }
-
-    staged.grayscale = MakeGrayscale(original);
-    current = std::move(staged);
-    return true;
-}
-
-// 让当前图片在主窗口里等比居中，窗口的空余部分显示背景
-// 原图纹理和抖动纹理都用当前图的原始分辨率，绘制时共用这个View来对齐
-//
+// RenderTexture可以像窗口一样draw，但绘制出的像素存进纹理
 // 数字图像处理实验四里，曾把原图像素乘以scale直接写到放大后的图上
 // 放大两倍时，原图位置0、1、2分别写到了0、2、4，中间的1和3就空出来了
 // 可以反过来遍历目标像素，从目标位置除以scale取回原图坐标
-// 比如目标位置3对应原图的1.5，双线性插值用这个小数位置附近的像素算出颜色
-//
-// 这里由SFML绘制时完成查坐标和采样。View使用原图坐标，viewport决定它在窗口里的位置
-void FitImageView(RenderWindow &window, DitherImage &image)
+// 这里由SFML完成坐标映射和双线性插值，得到缩小后的像素，再读回Image供抖动使用
+std::optional<Image> ShrinkImage(const Texture &original, Vector2u size)
 {
-    const Vector2u windowSize = window.getSize();
-    const Vector2u imageSize = image.grayscale.getSize();
-    // 这里的scale管整张图在窗口里怎么显示，NoiseSettings.scale单独控制噪声格大小
-    // 宽和高各算一个能放进窗口的比例，取较小的那个，两个方向都乘这个比例
-    // 例如800×600的图放进1600×900的窗口，比例取min(2, 1.5)，显示成1200×900
-    const float scale = std::min(static_cast<float>(windowSize.x) / imageSize.x,
-                                 static_cast<float>(windowSize.y) / imageSize.y);
-    // 图片缩放后的宽高除以窗口宽高，把显示区域写成0到1之间的比例
+    RenderTexture resized;
+    if (!resized.resize(size))
+    {
+        std::cerr << "无法创建缩小图像的纹理\n";
+        return std::nullopt;
+    }
+    // View覆盖完整的原图坐标范围，SFML把这个范围映射到较小的离屏纹理上
+    resized.setView(View(FloatRect({0.f, 0.f}, Vector2f(original.getSize()))));
+    resized.clear(Color::Transparent);
+    resized.draw(Sprite(original), RenderStates(BlendNone));
+    resized.display();
+    return resized.getTexture().copyToImage();
+}
+
+// 启动或切图时计算居中的显示区域，准备抖动使用的灰度图
+// current是正在显示的图片，先准备好新的纹理和View，成功后再一起替换
+bool PrepareDitherImage(const RenderWindow &window, const Image &original, DitherImage &current)
+{
+    DitherImage staged;
+    if (!staged.originalTexture.loadFromImage(original))
+    {
+        std::cerr << "准备原图纹理失败\n";
+        return false;
+    }
+
+    const Vector2f windowSize(window.getSize());
+    const Vector2f imageSize(original.getSize());
+    // 宽和高各算一个能放进窗口的比例，取较小的那个，图片就能等比显示
+    // 这个scale管整张图的显示尺寸，NoiseSettings.scale管参与抖动的像素怎样查噪声格
+    const float scale = std::min(windowSize.x / imageSize.x, windowSize.y / imageSize.y);
+    // viewport使用0到1的相对坐标，显示区域外的空白在两边平分
     const Vector2f viewportSize{
-        std::min(1.f, imageSize.x * scale / windowSize.x),
-        std::min(1.f, imageSize.y * scale / windowSize.y)};
-    // 把横向和纵向剩下的空白各分一半到两边，图片就在中间
-    const Vector2f viewportPosition{(1.f - viewportSize.x) / 2.f, (1.f - viewportSize.y) / 2.f};
+        std::clamp(imageSize.x * scale / windowSize.x, 1.f / windowSize.x, 1.f),
+        std::clamp(imageSize.y * scale / windowSize.y, 1.f / windowSize.y, 1.f)};
+    const Vector2f viewportPosition = (Vector2f{1.f, 1.f} - viewportSize) / 2.f;
+    const FloatRect viewport(viewportPosition, viewportSize);
+    staged.originalView = View(FloatRect({0.f, 0.f}, imageSize));
+    staged.originalView.setViewport(viewport);
 
-    View view(FloatRect({0.f, 0.f}, {static_cast<float>(imageSize.x), static_cast<float>(imageSize.y)}));
-    view.setViewport(FloatRect(viewportPosition, viewportSize));
-    // 设置后续draw使用的坐标映射，直到下一次setView
-    window.setView(view);
+    // setSmooth(true)让SFML混合相邻像素的颜色，原图缩小显示和ShrinkImage都用这一设置
+    staged.originalTexture.setSmooth(scale < 1.f);
+    if (scale < 1.f)
+    {
+        // 先缩到viewport实际占用的整数像素尺寸，再转灰度并抖动
+        // 生成的亮暗点最后按一个纹理像素对应一个窗口像素来显示，避免缩小时跳过网点
+        const Vector2u displaySize(window.getViewport(staged.originalView).size);
+        const auto resized = ShrinkImage(staged.originalTexture, displaySize);
+        if (!resized)
+            return false;
+        staged.grayscale = MakeGrayscale(*resized);
+    }
+    else
+        // 原尺寸或放大显示时，按原图尺寸抖动，画到窗口时用最近邻放大已有的亮暗点
+        staged.grayscale = MakeGrayscale(original);
 
-    // setView决定图片在窗口里的位置和大小，setSmooth决定绘制时怎样取纹理颜色
-    // 比如一个屏幕像素对应黑、白两个纹理像素之间的位置，而且更靠近黑色
-    // setSmooth(false)使用最近邻采样，直接取最近的黑色
-    // setSmooth(true)使用双线性插值，混合出偏黑的灰色，二维时用附近最多四个像素
-    // 这和实验四的MyResize用的是同一种插值思路，这里由SFML在绘制Sprite时处理
-    // scale小于1表示缩小，原图只在缩小时打开平滑采样
-    // 抖动纹理使用默认的最近邻采样，保留调色盘的两种颜色
-    // 最近邻缩小时可能跳过细小的抖动点，产生混叠。按1:1显示可以观察原来的点阵
-    image.originalTexture.setSmooth(scale < 1.f);
+    // 两张纹理共用同一个窗口绘制区域，各自用自己的像素尺寸建立View
+    const auto ditherSize = staged.grayscale.getSize();
+    if (!staged.ditherTexture.resize(ditherSize))
+    {
+        std::cerr << "准备抖动纹理失败\n";
+        return false;
+    }
+    staged.ditherView = View(FloatRect({0.f, 0.f}, Vector2f(ditherSize)));
+    staged.ditherView.setViewport(viewport);
+    current = std::move(staged);
+    return true;
 }
 
 // 生成side行、side列的白噪声矩阵，noise[y][x]是第y行第x列的阈值
@@ -206,15 +221,15 @@ NoiseMatrix GenerateWhiteNoise(unsigned int side, std::mt19937 &generator)
     return noise;
 }
 
-// 为横轴或纵轴预先建立查找表，coordinates[i]是原图位置i对应的噪声下标
-// length是原图这一轴的长度，side是噪声方块的边长
-// scale表示一个噪声格占几个原图像素，offset是以原图像素为单位的平移量
+// 为横轴或纵轴预先建立查找表，coordinates[i]是抖动输入图像中位置i对应的噪声下标
+// length是抖动输入图像这一轴的长度，side是噪声方块的边长
+// scale表示一个噪声格占几个抖动输入像素，offset是以这些像素为单位的平移量
 // 用取模实现重复平铺，让缩放和平移后的格号都落回0到side-1
 std::vector<unsigned int> MapNoiseAxis(unsigned int length, unsigned int side, float scale, int offset)
 {
     std::vector<unsigned int> coordinates(length);
 
-    // 直接平铺时，原图坐标对噪声边长取模即可
+    // 直接平铺时，输入像素坐标对噪声边长取模即可
     if (scale == 1.f && offset == 0)
     {
         for (unsigned int pixel = 0; pixel < length; ++pixel)
@@ -226,12 +241,12 @@ std::vector<unsigned int> MapNoiseAxis(unsigned int length, unsigned int side, f
     for (unsigned int pixel = 0; pixel < length; ++pixel)
     {
         // pixel是无符号整数，先转成double，减去offset后就能保留负数
-        // 噪声往右移时，左边的原图像素可能落到噪声第0格的左边
+        // 噪声往右移时，左边的输入像素可能落到噪声第0格的左边
         const double shiftedPixel = static_cast<double>(pixel) - offset;
 
         // 跟缩放图像一样，从目标位置反查来源时要除以scale
         // 噪声阈值按格子存，用floor找到落在哪一格，再取那一格的阈值
-        // 比如offset=0、scale=2时，原图坐标0和1都会查到噪声的第0格
+        // 比如offset=0、scale=2时，输入坐标0和1都会查到噪声的第0格
         const auto noisePixel = static_cast<std::int64_t>(std::floor(shiftedPixel / scale));
 
         // 取模让噪声图重复平铺。若余数为负，加一个边长就能绕回方块内
@@ -252,7 +267,7 @@ std::vector<unsigned int> MapNoiseAxis(unsigned int length, unsigned int side, f
 }
 
 // 用settings中的缩放和平移，把灰度图grayscale上的每个像素映射到噪声矩阵noise
-// 比较原图灰度与噪声阈值，从palette中选择亮色或暗色，保留原图的Alpha
+// 比较输入像素的灰度与噪声阈值，从palette中选择亮色或暗色，保留像素的Alpha
 // 结果按RGBA顺序写入output，调用方可以把这块像素数据直接上传到结果纹理
 void Dither_whitenoise(const Image &grayscale, const NoiseMatrix &noise,
                        const NoiseSettings &settings, const DitherPalette &palette,
@@ -271,7 +286,7 @@ void Dither_whitenoise(const Image &grayscale, const NoiseMatrix &noise,
         const auto &noiseRow = noise[noiseY[y]];
         for (unsigned int x = 0; x < width; ++x)
         {
-            // 用噪声图上的灰度做阈值，原图灰度大于阈值时选亮色，否则选暗色
+            // 用噪声图上的灰度做阈值，输入灰度大于阈值时选亮色，否则选暗色
             const std::uint8_t threshold = noiseRow[noiseX[x]];
             const Color &color = pixels[index] > threshold ? palette.light : palette.dark;
             output[index] = color.r;
@@ -284,11 +299,11 @@ void Dither_whitenoise(const Image &grayscale, const NoiseMatrix &noise,
 }
 
 // 生成噪声窗口显示的灰度图，宽高都是settings.side
-// 从原图左上角开始，使用和抖动相同的坐标映射和噪声矩阵
+// 从抖动输入图像的左上角开始，使用和抖动相同的坐标映射和噪声矩阵
 // 返回的Image中，每个像素的灰度就是该位置参与抖动比较的阈值
 Image MakeNoisePreview(const NoiseMatrix &noise, const NoiseSettings &settings)
 {
-    // 显示原图左上角一块同样大小的区域，使用与抖动相同的阈值坐标。
+    // 显示抖动输入图像左上角一块同样大小的区域，使用与抖动相同的阈值坐标
     const auto noiseX = MapNoiseAxis(settings.side, settings.side, settings.scale, settings.offset.x);
     const auto noiseY = MapNoiseAxis(settings.side, settings.side, settings.scale, settings.offset.y);
     // 缩放为1、平移为0时，预览刚好显示一个噪声方块
@@ -363,7 +378,7 @@ InputActions HandleInput(RenderWindow &window, RenderWindow &noiseWindow,
             case Keyboard::Scancode::NumpadMinus:
                 inputActions.settings.scale = std::max(0.25f, inputActions.settings.scale / 1.25f);
                 break;
-            // 方向键每次平移8个原图像素
+            // 方向键每次平移8个抖动输入像素
             case Keyboard::Scancode::Left:
                 inputActions.settings.offset.x -= 8;
                 break;
@@ -406,14 +421,14 @@ bool SwitchToNextImage(RenderWindow &window, DitherImage &image, std::size_t &im
     // 图片下标走到列表末尾后用取模回到0
     const auto nextIndex = (imageIndex + 1) % imageSources.size();
     const auto &nextSource = imageSources[nextIndex];
-    if (!LoadDitherImage(nextSource.path, image))
+    Image nextImage;
+    if (!LoadImg(nextSource.path, nextImage) || !PrepareDitherImage(window, nextImage, image))
         return false;
 
     imageIndex = nextIndex;
     // 新图尺寸可能不同，setTexture的第二个参数传true，让Sprite取新纹理的完整范围
     original.setTexture(image.originalTexture, true);
     ditherSprite.setTexture(image.ditherTexture, true);
-    FitImageView(window, image);
     window.setTitle(nextSource.title);
     return true;
 }
@@ -459,7 +474,6 @@ bool Mainloop(RenderWindow &window, RenderWindow &noiseWindow, DitherImage &imag
     Sprite ditherSprite(image.ditherTexture);
     std::vector<std::uint8_t> output;
     std::size_t imageIndex = 0; // main里先加载imageSources的第0张图
-    FitImageView(window, image);
 
     NoiseSettings settings;
     // random_device提供种子，mt19937之后就从同一个序列继续取随机数
@@ -497,6 +511,8 @@ bool Mainloop(RenderWindow &window, RenderWindow &noiseWindow, DitherImage &imag
             return false;
 
         window.clear();
+        // 原图和抖动图的纹理尺寸可能不同，根据显示模式选择对应的View
+        window.setView(showOriginal ? image.originalView : image.ditherView);
         window.draw(showOriginal ? original : ditherSprite);
         window.display();
 
@@ -509,7 +525,7 @@ bool Mainloop(RenderWindow &window, RenderWindow &noiseWindow, DitherImage &imag
 }
 
 // 程序入口，这里设置抖动结果使用的亮色、暗色
-// 先加载第一张测试图并准备纹理，再用Init初始化两个窗口，最后进入Mainloop
+// 先读取第一张测试图，再用Init创建两个窗口，按主窗口尺寸准备纹理后进入Mainloop
 // 正常退出返回0，读图、初始化或主循环失败时返回1
 int main()
 {
@@ -519,14 +535,18 @@ int main()
         Color(229, 255, 255) // 亮色 #E5FFFF
     };
 
-    DitherImage image;
+    Image firstImage;
     const auto &firstSource = imageSources.front();
-    if (!LoadDitherImage(firstSource.path, image))
+    if (!LoadImg(firstSource.path, firstImage))
         return 1;
 
     RenderWindow window;
     RenderWindow noiseWindow;
-    if (!Init(window, noiseWindow, image.grayscale.getSize(), firstSource.title))
+    if (!Init(window, noiseWindow, firstImage.getSize(), firstSource.title))
+        return 1;
+
+    DitherImage image;
+    if (!PrepareDitherImage(window, firstImage, image))
         return 1;
 
     return Mainloop(window, noiseWindow, image, palette) ? 0 : 1;
